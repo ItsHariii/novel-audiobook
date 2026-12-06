@@ -4,6 +4,25 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Sheet } from "@/components/ui/Sheet";
 import { AlertIcon, LinkIcon } from "@/components/ui/icons";
 import { Button } from "@/components/ui/primitives";
+import { authorizedFetch, browserSupabase } from "@/lib/supabase/browser";
+
+const MAX_PDF_BYTES = 50 * 1024 * 1024;
+
+/** Upload straight to storage, then have the server pull the text out. Returns the first chapter's link. */
+async function uploadPdf(file: File): Promise<string> {
+  const supabase = browserSupabase();
+  if (!supabase) throw new Error("Opening PDFs needs your cloud library. Sign in first.");
+  if (file.size > MAX_PDF_BYTES) throw new Error("That PDF is over 50 MB.");
+  const start = await authorizedFetch("/api/pdf", { method: "POST" }).then((r) => r.json());
+  if (!start.ok) throw new Error(start.error || "Couldn't start the upload.");
+  const { error } = await supabase.storage.from("pdf-uploads").uploadToSignedUrl(start.path, start.token, file, { contentType: "application/pdf" });
+  if (error) throw new Error("Upload failed. Check your connection and try again.");
+  const done = await authorizedFetch("/api/pdf/ingest", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: start.id, path: start.path }),
+  }).then((r) => r.json());
+  if (!done.ok) throw new Error(done.error || "Couldn't read that PDF.");
+  return done.url as string;
+}
 
 const KNOWN_SOURCES = ["skydemonorder.com", "maehwasup.com", "novtales.com", "amethystwriters.com", "asurascans.com"];
 
@@ -40,17 +59,20 @@ export function AddSheet(props: {
   const [attempt, setAttempt] = useState("");
   const [canPaste, setCanPaste] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const [pdfError, setPdfError] = useState<string | null>(null);
+  const [pdfName, setPdfName] = useState<string | null>(null);
 
   useEffect(() => {
     setCanPaste(typeof navigator !== "undefined" && !!navigator.clipboard?.readText);
   }, []);
 
   useEffect(() => {
-    if (!props.open) setPhase("idle");
+    if (!props.open) { setPhase("idle"); setPdfError(null); }
   }, [props.open]);
 
   useEffect(() => {
-    if (phase !== "working" || props.loading) return;
+    if (phase !== "working" || props.loading || !attempt) return;
     if (props.error && props.loadedUrl !== attempt) setPhase("failed");
     else if (props.loadedUrl === attempt) {
       setPhase("idle");
@@ -67,6 +89,22 @@ export function AddSheet(props: {
     props.onSubmit(url);
   };
 
+  const pickPdf = async (file: File | undefined) => {
+    if (!file) return;
+    setPdfError(null);
+    setPdfName(file.name);
+    setPhase("working");
+    try {
+      const url = await uploadPdf(file);
+      setAttempt(url);
+      props.onUrl(url);
+      props.onSubmit(url);
+    } catch (e) {
+      setPdfError((e as Error).message);
+      setPhase("failed");
+    }
+  };
+
   const paste = async () => {
     try {
       const text = (await navigator.clipboard.readText()).trim();
@@ -75,7 +113,8 @@ export function AddSheet(props: {
     } catch {}
   };
 
-  const link = describeLink(attempt || props.url);
+  const isPdf = !!pdfName && (!attempt || attempt.includes("pdf.tome.invalid"));
+  const link = isPdf ? { host: pdfName!, path: "" } : describeLink(attempt || props.url);
 
   return (
     <Sheet open={props.open} onClose={props.onClose} label="Add a novel or comic">
@@ -94,7 +133,7 @@ export function AddSheet(props: {
             <span className="animate-tome-sweep absolute inset-y-0 left-0 w-1/3 rounded-full bg-[var(--color-accent)]" />
           </div>
           <ul className="mt-5 space-y-3 text-sm">
-            <Step active>Reading the chapter</Step>
+            <Step active>{isPdf ? "Extracting the text" : "Reading the chapter"}</Step>
             <Step>Adding to your library</Step>
           </ul>
           <p className="mt-5 text-[12.5px] leading-relaxed text-[var(--color-dim)]">This keeps running if you close the sheet.</p>
@@ -107,8 +146,8 @@ export function AddSheet(props: {
           <div className="grid h-12 w-12 place-items-center rounded-2xl bg-[var(--color-failed-soft)] text-[var(--color-failed)]">
             <AlertIcon size={22} />
           </div>
-          <h2 className="mt-4 font-serif text-[22px] font-medium">That link didn&apos;t work</h2>
-          <p className="mt-2 text-sm leading-relaxed text-[var(--color-muted)]">{props.error}</p>
+          <h2 className="mt-4 font-serif text-[22px] font-medium">{pdfError ? "That PDF didn\u2019t work" : "That link didn\u2019t work"}</h2>
+          <p className="mt-2 text-sm leading-relaxed text-[var(--color-muted)]">{pdfError ?? props.error}</p>
           <div className="mt-4 rounded-2xl bg-[var(--color-panel-2)] p-4">
             <p className="eyebrow mb-3">Things that usually fix it</p>
             <ul className="space-y-2 text-[13.5px] leading-snug">
@@ -117,15 +156,15 @@ export function AddSheet(props: {
               <li className="flex gap-2"><span aria-hidden className="text-[var(--color-dim)]">·</span>Try a mirror site if the original is behind Cloudflare</li>
             </ul>
           </div>
-          <p className="mt-3 truncate rounded-xl border border-[var(--color-border)] px-3 py-2.5 text-[12.5px] text-[var(--color-dim)]">{attempt}</p>
+          <p className="mt-3 truncate rounded-xl border border-[var(--color-border)] px-3 py-2.5 text-[12.5px] text-[var(--color-dim)]">{pdfError ? pdfName : attempt}</p>
           <div className="mt-4 flex gap-2.5">
-            <Button className="flex-1" onClick={() => submit()}>Try again</Button>
+            <Button className="flex-1" onClick={() => (pdfError ? (setPhase("idle"), setPdfError(null), setTimeout(() => fileRef.current?.click(), 0)) : submit())}>{pdfError ? "Choose another PDF" : "Try again"}</Button>
             <Button variant="secondary" className="flex-1" onClick={() => { setPhase("idle"); setTimeout(() => inputRef.current?.select(), 0); }}>Edit link</Button>
           </div>
-          <button type="button" onClick={() => { setPhase("idle"); props.onOpenComic(attempt); }}
+          {!pdfError && <button type="button" onClick={() => { setPhase("idle"); props.onOpenComic(attempt); }}
             className="mt-2.5 h-11 w-full rounded-xl text-[13.5px] font-semibold text-[var(--color-accent-text)] hover:bg-[var(--color-hover)]">
             It&apos;s a comic · open in comic reader
-          </button>
+          </button>}
         </div>
       )}
 
@@ -171,6 +210,12 @@ export function AddSheet(props: {
             </div>
           </div>
           <Button type="submit" className="mt-6 w-full" disabled={props.loading}>{props.loading ? "Loading…" : "Open chapter"}</Button>
+          <input ref={fileRef} type="file" accept="application/pdf,.pdf" className="sr-only" tabIndex={-1} aria-label="Choose a PDF file"
+            onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; void pickPdf(f); }} />
+          <button type="button" onClick={() => fileRef.current?.click()}
+            className="mt-2.5 h-11 w-full rounded-xl text-[13.5px] font-semibold text-[var(--color-accent-text)] hover:bg-[var(--color-hover)]">
+            Or open a PDF from your device
+          </button>
         </form>
       )}
     </Sheet>

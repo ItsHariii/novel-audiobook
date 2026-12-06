@@ -1,6 +1,16 @@
 import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 
+/** Edge TTS drops requests now and then; one quick retry saves a whole job attempt. */
 export async function synthesize(text: string, voice: string): Promise<Buffer> {
+  try {
+    return await synthesizeOnce(text, voice);
+  } catch (first) {
+    console.warn("[tome] tts retry", first instanceof Error ? first.message : first);
+    return synthesizeOnce(text, voice);
+  }
+}
+
+async function synthesizeOnce(text: string, voice: string): Promise<Buffer> {
   const tts = new MsEdgeTTS();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -19,7 +29,7 @@ export async function synthesize(text: string, voice: string): Promise<Buffer> {
         return Buffer.concat(buffers);
       })(),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => { tts.close(); reject(new Error("Audio generation timed out")); }, 25_000);
+        timer = setTimeout(() => { tts.close(); reject(new Error("Audio generation timed out")); }, 20_000);
       }),
     ]);
   } finally {

@@ -72,7 +72,8 @@ const MEDIA_LOG_EVENTS = ["waiting", "stalled", "suspend", "playing", "pause", "
 // for good, because a single refresh that came back empty was treated as "no
 // more audio" rather than "not yet".
 const CONTINUE_RETRY_MS = [3_000, 5_000, 8_000, 12_000, 15_000];
-const MAX_CONTINUE_ATTEMPTS = 40;
+// ~15 s apart once backed off, so this keeps trying for close to an hour.
+const MAX_CONTINUE_ATTEMPTS = 240;
 // A queued seek blocks progress capture so we never save a position we have not
 // applied yet. Bounded, so a restore that never matches cannot freeze saving.
 const PENDING_RESTORE_GRACE_MS = 5_000;
@@ -921,6 +922,13 @@ export default function Player({ library }: { library: ReturnType<typeof useLibr
       await recoverPlayback();
       return;
     }
+    // Ended at the close of the prepared run: play() would restart it from the
+    // top. Pick up the next chapters instead (or keep waiting for them).
+    if (a.ended && current.sessionId && !playback.session?.terminal) {
+      wantPlayRef.current = true;
+      await continuePreparedSession();
+      return;
+    }
     if (a.paused) {
       try {
         await a.play();
@@ -932,7 +940,19 @@ export default function Player({ library }: { library: ReturnType<typeof useLibr
       a.pause();
       setIsPlaying(false);
     }
-  }, [current, stalled, recoverPlayback]);
+  }, [current, stalled, recoverPlayback, playback.session?.terminal, continuePreparedSession]);
+
+  // Timers freeze while the app is backgrounded or the phone is locked, so a
+  // chapter boundary reached meanwhile leaves the element ended with no retry
+  // pending. Look again as soon as we are visible.
+  useEffect(() => {
+    if (!current?.sessionId) return;
+    const onVisible = () => {
+      if (document.visibilityState === "visible" && audioRef.current?.ended) void continuePreparedSession();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [current?.sessionId, continuePreparedSession]);
 
   const seekAbsolute = useCallback((t: number) => {
     const a = audioRef.current;

@@ -5,6 +5,8 @@ import { cacheKey, getCached, setCached, type CachedChapter } from "./cache";
 import { estimateDuration } from "./playlist";
 import { publicUrl } from "./public-url";
 import { safeFetch, type SafeResponse } from "@/lib/http/safeFetch";
+import { parsePdfUrl } from "@/lib/pdf/split";
+import { fetchPdfChapter } from "@/lib/pdf/server";
 
 export class ChapterFetchError extends Error {
   readonly status: number;
@@ -38,6 +40,14 @@ async function parseChapter(chapterUrl: string): Promise<Chapter> {
   }
   if (target.protocol !== "https:" && target.protocol !== "http:") {
     throw new ChapterFetchError("Only http(s) URLs are allowed", 400);
+  }
+  // Uploaded PDFs live in our own database under a reserved pseudo-host.
+  if (parsePdfUrl(target.toString())) {
+    try {
+      return await fetchPdfChapter(target.toString());
+    } catch (err) {
+      throw new ChapterFetchError((err as Error).message, 404);
+    }
   }
   await publicUrl(target);
 
