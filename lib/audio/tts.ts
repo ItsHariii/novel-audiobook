@@ -1,13 +1,12 @@
 import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 
-/** Edge TTS drops requests now and then; one quick retry saves a whole job attempt. */
-export async function synthesize(text: string, voice: string): Promise<Buffer> {
-  try {
-    return await synthesizeOnce(text, voice);
-  } catch (first) {
-    console.warn("[tome] tts retry", first instanceof Error ? first.message : first);
-    return synthesizeOnce(text, voice);
-  }
+// From Vercel's datacenter IPs Edge TTS can take 15s+ to answer, so a short cap
+// kills requests that would have succeeded. One generous attempt per job run
+// fits inside the worker's maxDuration; the job queue handles retries.
+const ATTEMPT_TIMEOUT_MS = 45_000;
+
+export function synthesize(text: string, voice: string): Promise<Buffer> {
+  return synthesizeOnce(text, voice);
 }
 
 async function synthesizeOnce(text: string, voice: string): Promise<Buffer> {
@@ -29,7 +28,7 @@ async function synthesizeOnce(text: string, voice: string): Promise<Buffer> {
         return Buffer.concat(buffers);
       })(),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => { tts.close(); reject(new Error("Audio generation timed out")); }, 20_000);
+        timer = setTimeout(() => { tts.close(); reject(new Error("Audio generation timed out")); }, ATTEMPT_TIMEOUT_MS);
       }),
     ]);
   } finally {
