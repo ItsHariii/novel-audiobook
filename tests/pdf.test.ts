@@ -104,3 +104,17 @@ test("chunkPages and pageAt map chunks to PDF pages", () => {
   assert.equal(pageAt(ranges[0], 0.9), 6);
   assert.equal(pageAt(undefined, 0.5), null);
 });
+
+import { nextStrip } from "../lib/pdf/strip";
+
+const ch = (url: string, nextUrl: string | null) => ({ chapter: { url, nextUrl } });
+
+test("nextStrip keeps, appends or resets", () => {
+  const a = ch("a", "b"), b = ch("b", "c"), c = ch("c", null);
+  assert.deepEqual(nextStrip([a, b], a), { items: [a, b], reset: false });
+  assert.deepEqual(nextStrip([a, b], b), { items: [a, b], reset: false });
+  assert.deepEqual(nextStrip([a, b], c), { items: [a, b, c], reset: false });
+  assert.deepEqual(nextStrip([a], c), { items: [c], reset: true });
+  assert.deepEqual(nextStrip([], a), { items: [a], reset: true });
+  assert.deepEqual(nextStrip([a], null), { items: [], reset: true });
+});

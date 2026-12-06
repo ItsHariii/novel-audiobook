@@ -15,11 +15,35 @@ const MARGINS: Record<ReaderMargin, string> = {
   wide: "max-w-[600px] px-8 sm:px-10",
 };
 
+/** One chapter's worth of text. Several of them can share a scroll (PDF reader). */
+export interface ReaderSection {
+  key: string;
+  chunks: Chunk[];
+  header?: ReactNode;
+}
+
+export interface ReaderVisible {
+  sectionKey: string;
+  /** First chunk reaching the top edge, and how far into it the edge is (0–1). */
+  chunk: number;
+  offset: number;
+  /** How far through the section the top edge is (0–1). */
+  fraction: number;
+}
+
 export function ReaderPanel(props: {
+  /** Scroll resets to the top when this changes. */
   chapterKey: string;
   chunks: Chunk[];
+  /** Replaces `chunks` and the header: chapters one after another. */
+  sections?: ReaderSection[];
+  /** The section that owns `currentChunkIndex` (the one being narrated). */
+  activeKey?: string;
+  onVisible?: (visible: ReaderVisible) => void;
+  /** Within a screen and a half of the end of the last section. */
+  onNearEnd?: () => void;
   currentChunkIndex: number;
-  onPickChunk: (i: number) => void;
+  onPickChunk: (i: number, sectionKey?: string) => void;
   readerFontSize: number;
   lineHeight?: number;
   face?: ReaderFace;
@@ -38,7 +62,7 @@ export function ReaderPanel(props: {
   canReachEnd?: boolean;
   onReachedEnd?: () => void;
   restorePosition?: { chunk: number; offset: number };
-  onPosition?: (position: { chunk: number; offset: number }) => void;
+  onPosition?: (position: { chunk: number; offset: number; sectionKey: string }) => void;
 }) {
   const {
     chapterKey,
@@ -61,7 +85,20 @@ export function ReaderPanel(props: {
     onReachedEnd,
   } = props;
 
-  const refs = useRef<Array<HTMLButtonElement | null>>([]);
+  const sections = useMemo<ReaderSection[]>(
+    () => props.sections ?? [{ key: chapterKey, chunks, header }],
+    [props.sections, chapterKey, chunks, header],
+  );
+  const activeKey = props.activeKey ?? sections[0].key;
+  const refs = useRef(new Map<string, HTMLButtonElement>());
+  const nodeKey = (section: string, index: number) => `${section}:${index}`;
+  // Every chunk in reading order, for finding what sits at the top edge.
+  const flat = useMemo(() => sections.flatMap((s) => s.chunks.map((c) => ({ section: s.key, index: c.index }))), [sections]);
+  const onNearEndRef = useRef(props.onNearEnd);
+  onNearEndRef.current = props.onNearEnd;
+  const onVisibleRef = useRef(props.onVisible);
+  onVisibleRef.current = props.onVisible;
+  const visibleRef = useRef("");
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const scrollRafRef = useRef<number | null>(null);
   const onReachedEndRef = useRef(onReachedEnd);
@@ -88,10 +125,11 @@ export function ReaderPanel(props: {
     const position = props.restorePosition;
     if (!container || !position) return;
     const frame = requestAnimationFrame(() => {
-      const node = refs.current[position.chunk];
+      const node = refs.current.get(nodeKey(sections[0].key, position.chunk));
       if (node) container.scrollTop += node.getBoundingClientRect().top - container.getBoundingClientRect().top + position.offset * node.offsetHeight;
     });
     return () => cancelAnimationFrame(frame);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.restorePosition, readingMode]);
 
   // Audio readiness replaces chunk durations, not the chapter. Only a new URL
@@ -119,7 +157,7 @@ export function ReaderPanel(props: {
     if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
     scrollRafRef.current = requestAnimationFrame(() => {
       scrollRafRef.current = null;
-      const node = refs.current[currentChunkIndex];
+      const node = refs.current.get(nodeKey(activeKey, currentChunkIndex));
       if (!node) return;
       node.scrollIntoView({ block: "center", behavior: reducedMotion ? "auto" : "smooth" });
     });
@@ -129,7 +167,7 @@ export function ReaderPanel(props: {
         scrollRafRef.current = null;
       }
     };
-  }, [currentChunkIndex, chapterKey, reducedMotion, readingMode, followAudio]);
+  }, [currentChunkIndex, activeKey, chapterKey, reducedMotion, readingMode, followAudio]);
 
   // Fire `onUserScroll` only on user-initiated scroll gestures (wheel or
   // touchmove). Skips programmatic scrollIntoView above.
@@ -248,6 +286,16 @@ export function ReaderPanel(props: {
 
   const progress = Math.min(1, overscroll / OVERSCROLL_THRESHOLD);
 
+  // A short chapter may not scroll at all, so nothing would ever ask for the next one.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !onNearEndRef.current) return;
+    const frame = requestAnimationFrame(() => {
+      if (el.scrollHeight - el.scrollTop - el.clientHeight < el.clientHeight * 1.5) onNearEndRef.current?.();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [sections]);
+
   return (
     <div
       ref={scrollRef}
@@ -257,11 +305,43 @@ export function ReaderPanel(props: {
         if (!container) return;
         const range = container.scrollHeight - container.clientHeight;
         onScrollProgress?.(range > 0 ? Math.min(1, container.scrollTop / range) : 0);
-        if ((!readingMode && followAudio) || !props.onPosition) return;
+        if (onNearEndRef.current && range - container.scrollTop < container.clientHeight * 1.5) onNearEndRef.current();
+        if (((!readingMode && followAudio) || !props.onPosition) && !onVisibleRef.current) return;
         const top = container.getBoundingClientRect().top;
-        const index = refs.current.findIndex((node) => node && node.getBoundingClientRect().bottom > top);
-        const node = refs.current[index];
-        if (node) props.onPosition({ chunk: index, offset: Math.max(0, Math.min(1, (top - node.getBoundingClientRect().top) / node.offsetHeight)) });
+        // Chunks are in reading order, so the first one still below the edge is found by bisection.
+        const firstBelow = (edge: number) => {
+          let lo = 0, hi = flat.length - 1, found = -1;
+          while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            const node = refs.current.get(nodeKey(flat[mid].section, flat[mid].index));
+            if (node && node.getBoundingClientRect().bottom > edge) { found = mid; hi = mid - 1; } else lo = mid + 1;
+          }
+          return found;
+        };
+        const index = firstBelow(top);
+        const at = flat[index];
+        const node = at && refs.current.get(nodeKey(at.section, at.index));
+        if (node && props.onPosition && !((!readingMode && followAudio))) {
+          props.onPosition({ chunk: at.index, offset: Math.max(0, Math.min(1, (top - node.getBoundingClientRect().top) / node.offsetHeight)), sectionKey: at.section });
+        }
+        if (onVisibleRef.current) {
+          // The chapter in view is the one under the upper quarter of the screen, so the
+          // heading switches as the next chapter's title rises, not when it has left.
+          const seen = flat[firstBelow(top + container.clientHeight * 0.25)] ?? at;
+          const seenNode = seen && refs.current.get(nodeKey(seen.section, seen.index));
+          if (!seen || !seenNode) return;
+          const section = sections.find((x) => x.key === seen.section);
+          const first = refs.current.get(nodeKey(seen.section, section?.chunks[0]?.index ?? 0));
+          const last = refs.current.get(nodeKey(seen.section, section?.chunks[section.chunks.length - 1]?.index ?? 0));
+          const span = first && last ? last.getBoundingClientRect().bottom - first.getBoundingClientRect().top : 0;
+          const fraction = span > 0 && first ? Math.max(0, Math.min(1, (top - first.getBoundingClientRect().top) / span)) : 0;
+          const rounded = Math.round(fraction * 200) / 200;
+          const sig = `${seen.section}:${seen.index}:${rounded}`;
+          if (sig !== visibleRef.current) {
+            visibleRef.current = sig;
+            onVisibleRef.current({ sectionKey: seen.section, chunk: seen.index, offset: Math.max(0, Math.min(1, (top - seenNode.getBoundingClientRect().top) / seenNode.offsetHeight)), fraction: rounded });
+          }
+        }
       }}
       onClickCapture={(e) => {
         if (!chromeHidden || !onRevealChrome) return;
@@ -273,35 +353,40 @@ export function ReaderPanel(props: {
       style={{ fontSize: `${readerFontSize}px` }}
     >
       <div className={`mx-auto pb-40 pt-6 sm:pt-10 ${MARGINS[margin]}`}>
-        {header}
-        <div className={face === "serif" ? "font-serif" : "font-sans"}>
-          {chunks.map((c) => {
-            const isCurrent = followAudio && !readingMode && c.index === currentChunkIndex;
-            return (
-              <button
-                ref={(el) => {
-                  refs.current[c.index] = el;
-                }}
-                key={c.index}
-                type="button"
-                onClick={() => onPickChunk(c.index)}
-                aria-current={isCurrent || undefined}
-                className="relative -mx-3 block w-[calc(100%+1.5rem)] cursor-text rounded-md px-3 text-left"
-              >
-                <span
-                  aria-hidden
-                  className={`absolute -left-1 bottom-[0.6em] top-[0.35em] w-[3px] rounded-full bg-[var(--color-accent)] transition-opacity duration-300 ${isCurrent ? "opacity-100" : "opacity-0"}`}
-                />
-                <p
-                  className="mb-[1.05em] whitespace-pre-wrap tracking-[-0.003em] text-[var(--color-text)]/[0.88]"
-                  style={{ lineHeight }}
-                >
-                  {c.text}
-                </p>
-              </button>
-            );
-          })}
-        </div>
+        {sections.map((section) => (
+          <section key={section.key} data-section={section.key}>
+            {section.header}
+            <div className={face === "serif" ? "font-serif" : "font-sans"}>
+              {section.chunks.map((c) => {
+                const isCurrent = followAudio && !readingMode && section.key === activeKey && c.index === currentChunkIndex;
+                return (
+                  <button
+                    ref={(el) => {
+                      if (el) refs.current.set(nodeKey(section.key, c.index), el);
+                      else refs.current.delete(nodeKey(section.key, c.index));
+                    }}
+                    key={c.index}
+                    type="button"
+                    onClick={() => onPickChunk(c.index, section.key)}
+                    aria-current={isCurrent || undefined}
+                    className="relative -mx-3 block w-[calc(100%+1.5rem)] cursor-text rounded-md px-3 text-left"
+                  >
+                    <span
+                      aria-hidden
+                      className={`absolute -left-1 bottom-[0.6em] top-[0.35em] w-[3px] rounded-full bg-[var(--color-accent)] transition-opacity duration-300 ${isCurrent ? "opacity-100" : "opacity-0"}`}
+                    />
+                    <p
+                      className="mb-[1.05em] whitespace-pre-wrap tracking-[-0.003em] text-[var(--color-text)]/[0.88]"
+                      style={{ lineHeight }}
+                    >
+                      {c.text}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        ))}
         {canReachEnd && <ChapterEndHint progress={progress} label={props.nextLabel} />}
         {footer}
       </div>

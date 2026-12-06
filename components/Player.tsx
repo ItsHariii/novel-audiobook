@@ -12,6 +12,7 @@ import { LibraryScreen } from "@/components/screens/LibraryScreen";
 import { NowPlayingScreen } from "@/components/screens/NowPlayingScreen";
 import { ReaderScreen } from "@/components/screens/ReaderScreen";
 import { ComicReaderScreen } from "@/components/screens/ComicReaderScreen";
+import { PdfChapterSheet } from "@/components/screens/PdfChapterSheet";
 import { FONT_MAX, FONT_MIN, ReaderSettingsSheet, type ReaderPrefs } from "@/components/screens/ReaderSettings";
 import { SearchScreen } from "@/components/screens/SearchScreen";
 import { YouScreen } from "@/components/screens/YouScreen";
@@ -29,6 +30,7 @@ import { authorizedFetch } from "@/lib/supabase/browser";
 import { looksLikeComic } from "@/lib/comics/detect";
 import { clearLocalPosition } from "@/lib/comics/position";
 import { usePlaybackSession } from "@/lib/audio/usePlaybackSession";
+import { useChapterStrip } from "@/lib/pdf/useChapterStrip";
 import { restoreApplies, type PendingRestore } from "@/lib/audio/restore";
 import {
   normalizeMode,
@@ -228,10 +230,11 @@ export default function Player({ library }: { library: ReturnType<typeof useLibr
   const abortRef = useRef<AbortController | null>(null);
   const prefetchAbortRef = useRef<AbortController | null>(null);
   const captureRef = useRef<() => void>(() => {});
-  const readerPositionRef = useRef({ chunk: 0, offset: 0 });
+  const readerPositionRef = useRef<{ chunk: number; offset: number; url?: string }>({ chunk: 0, offset: 0 });
   const recoveryAttemptsRef = useRef(0);
   const attachedUrlRef = useRef("");
   const cloudSleepRef = useRef<{ sleep: SleepMode; sessionId: string; rate: number; stop: number } | null>(null);
+  const [pdfChaptersOpen, setPdfChaptersOpen] = useState(false);
   const [readerRestore, setReaderRestore] = useState({ chunk: 0, offset: 0 });
   const [localHydrated, setLocalHydrated] = useState(false);
   const voiceAnchorRef = useRef<{ url: string; chunk: number; fraction: number } | null>(null);
@@ -663,6 +666,14 @@ export default function Player({ library }: { library: ReturnType<typeof useLibr
     [attachSource, pushHistory],
   );
 
+  // PDF books scroll from one chapter into the next. The strip only holds the
+  // text of those chapters; `current` (and so the audio) stays where it is
+  // until the listener asks to hear another one.
+  const isPdf = current?.chapter.source === "PDF";
+  const strip = useChapterStrip<LoadedChapter>(current, isPdf, useCallback((url: string) => fetchChapterMeta(url, voice), [fetchChapterMeta, voice]));
+  const stripRef = useRef(strip.items);
+  stripRef.current = strip.items;
+
   // First-mount auto-resume.
   useEffect(() => {
     if (didAutoResumeRef.current) return;
@@ -676,12 +687,21 @@ export default function Player({ library }: { library: ReturnType<typeof useLibr
     void loadChapterFromUrl(savedUrl, false, saved?.voice);
   }, [loadChapterFromUrl, localHydrated, library.enabled, library.hydrated, library.user, novelEntries, library.restore]);
 
+  // A PDF's page is already where the reader left it when audio crosses into a
+  // chapter on screen, or when a chapter further down is chosen to listen to:
+  // only restore a saved spot when the strip starts over.
+  const restoredStripRef = useRef(-1);
   useEffect(() => {
     if (!current) return;
+    if (isPdf) {
+      if (restoredStripRef.current === strip.id) return;
+      restoredStripRef.current = strip.id;
+    }
     let position = { chunk: 0, offset: 0 };
     try { position = JSON.parse(localStorage.getItem(`nab:reader:${current.chapter.url}`) || JSON.stringify(position)); } catch {}
-    readerPositionRef.current = position;
+    readerPositionRef.current = { ...position, url: current.chapter.url };
     setReaderRestore(position);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [current?.chapter.url]);
 
   useEffect(() => {
@@ -972,18 +992,30 @@ export default function Player({ library }: { library: ReturnType<typeof useLibr
     [timing, seekAbsolute, current?.startOffset],
   );
 
+  // Hear a chapter other than the open one (it is further down a PDF's strip)
+  // starting at part `chunk`. The text stays on screen while its audio loads.
+  const listenInOtherChapter = useCallback((url: string, chunk: number, fraction: number) => {
+    voiceAnchorRef.current = { url, chunk, fraction };
+    readerPositionRef.current = { chunk, offset: fraction, url };
+    void loadChapterFromUrl(url, true, voice, true);
+  }, [loadChapterFromUrl, voice]);
+
   const onPickChunk = useCallback(
-    (i: number) => {
+    (i: number, sectionKey?: string) => {
       if (!current || !timing) return;
+      if (sectionKey && sectionKey !== current.chapter.url) {
+        listenInOtherChapter(sectionKey, Math.max(0, i), 0);
+        return;
+      }
       const idx = Math.max(0, Math.min(current.chunks.length - 1, i));
       if (current.audioPending) {
         setCurrentChunkIndex(idx);
-        readerPositionRef.current = { chunk: idx, offset: 0 };
+        readerPositionRef.current = { chunk: idx, offset: 0, url: current.chapter.url };
         return;
       }
       seekAbsolute(timing.cumDurations[idx]);
     },
-    [current, timing, seekAbsolute],
+    [current, timing, seekAbsolute, listenInOtherChapter],
   );
 
   const goPrevChapter = useCallback(() => {
@@ -1038,6 +1070,23 @@ export default function Player({ library }: { library: ReturnType<typeof useLibr
       if (queued && Date.now() - queued.at < PENDING_RESTORE_GRACE_MS) return;
       const a = audioRef.current;
       if (!a) return;
+      // Reading ahead of the narration in a PDF: the spot that matters is the one on screen.
+      const reading = readerPositionRef.current;
+      const readingItem = a.paused && reading.url && reading.url !== current.chapter.url
+        ? stripRef.current.find((c) => c.chapter.url === reading.url) : undefined;
+      if (readingItem) {
+        const ch = readingItem.chapter;
+        const saved = library.restore(ch.url);
+        const p: ChapterProgress = {
+          chapterUrl: ch.url, bookKey: bookKey(ch), title: ch.title, bookTitle: ch.bookTitle, chapterLabel: ch.chapterLabel, source: ch.source,
+          mode: viewMode, audioTime: saved?.audioTime ?? 0, voice: saved?.voice ?? current.voice,
+          readerChunk: reading.chunk, readerOffset: reading.offset, wordIndex: saved?.wordIndex ?? 0,
+          coverUrl: coversRef.current[bookKey(ch)] || saved?.coverUrl,
+        };
+        try { writeLegacyPosition(p); localStorage.setItem(LS_URL, p.chapterUrl); } catch {}
+        library.capture(p);
+        return;
+      }
       const active = current.sessionId ? playback.atTime(a.currentTime) : current;
       if (!active) return; // Wait for the durable timeline after background catch-up.
       const saved = library.restore(active.chapter.url);
@@ -1355,7 +1404,11 @@ export default function Player({ library }: { library: ReturnType<typeof useLibr
     if (!a || !current || current.audioPending) return;
     // Only move the audio when the page has moved on from the part it is at,
     // so a paused chapter resumes where it stopped.
-    const chunk = readerPositionRef.current.chunk;
+    const { chunk, offset, url } = readerPositionRef.current;
+    if (url && url !== current.chapter.url && stripRef.current.some((c) => c.chapter.url === url)) {
+      listenInOtherChapter(url, chunk, offset);
+      return;
+    }
     if (chunk !== currentChunkIndex) onPickChunk(chunk);
     if (a.paused) await togglePlay();
   };
@@ -1543,7 +1596,7 @@ export default function Player({ library }: { library: ReturnType<typeof useLibr
               onPickChapter={(url) => pickHistory(url, { surface: "reader" })}
               onPickBook={(key) => { setFocusBook(key); goTab("library"); setFocusBook(key); }}
               onPickChunk={(i) => {
-                readerPositionRef.current = { chunk: i, offset: 0 };
+                readerPositionRef.current = { chunk: i, offset: 0, url: current?.chapter.url };
                 setReaderRestore({ chunk: i, offset: 0 });
                 if (current?.audioPending || !isPlaying) setCurrentChunkIndex(i);
                 openSurface("reader");
@@ -1607,7 +1660,9 @@ export default function Player({ library }: { library: ReturnType<typeof useLibr
                 audio={audioState}
                 followAudio={isPlaying}
                 restorePosition={readerRestore}
-                onPosition={(position) => { readerPositionRef.current = position; }}
+                onPosition={(position) => { readerPositionRef.current = { chunk: position.chunk, offset: position.offset, url: position.sectionKey }; }}
+                strip={isPdf ? { id: strip.id, items: strip.items, tail: strip.tail, onExtend: () => void strip.extend(), onRetry: () => void strip.extend(true) } : undefined}
+                playbackRate={playbackRate}
                 status={statusBanner}
                 totalSeconds={(timing?.totalDuration ?? current.totalDuration) / (playbackRate || 1)}
                 canPrev={!!current.chapter.prevUrl}
@@ -1620,7 +1675,7 @@ export default function Player({ library }: { library: ReturnType<typeof useLibr
                   void loadChapterFromUrl(nextUrl, isPlaying);
                 }}
                 onBack={() => openSurface(null)}
-                onChapters={() => { setFocusBook(currentBook?.key ?? null); goTab("library"); setFocusBook(currentBook?.key ?? null); }}
+                onChapters={() => { if (isPdf && current?.chapter.bookId) { setPdfChaptersOpen(true); return; } setFocusBook(currentBook?.key ?? null); goTab("library"); setFocusBook(currentBook?.key ?? null); }}
                 onPrev={goPrevChapter}
                 onNext={goNextChapter}
                 onListen={() => void listenFromHere()}
@@ -1721,6 +1776,14 @@ export default function Player({ library }: { library: ReturnType<typeof useLibr
           onClose={() => setComicUrl(null)}
         />
       )}
+
+      <PdfChapterSheet
+        open={pdfChaptersOpen && isPdf}
+        bookId={current?.chapter.bookId}
+        currentUrl={current?.chapter.url ?? ""}
+        onClose={() => setPdfChaptersOpen(false)}
+        onPick={(url) => { setPdfChaptersOpen(false); void loadChapterFromUrl(url, isPlaying); }}
+      />
 
       <ReaderSettingsSheet
         open={readerSettingsOpen}
