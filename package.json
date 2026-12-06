@@ -2,7 +2,9 @@
   "name": "novel-audiobook",
   "version": "0.1.0",
   "private": true,
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "dev": "next dev",
     "build": "next build",
@@ -22,6 +24,7 @@
     "react-dom": "^19.0.0",
     "server-only": "^0.0.1",
     "undici": "^7.25.0",
+    "unpdf": "^2.2.3",
     "zod": "^4.6.5"
   },
   "overrides": {

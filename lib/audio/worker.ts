@@ -6,6 +6,9 @@ import { synthesize } from "./tts";
 import { packMp3 } from "./mp3";
 import type { AudioAsset, AudioPart } from "./types";
 
+// Keep in sync with claim_audio_job() (migration 202612060002).
+const MAX_ATTEMPTS = 5;
+
 interface Job {
   id: string;
   session_id: string | null;
@@ -29,6 +32,11 @@ async function prepare(job: Job) {
   check(await db.from("session_chapters").upsert({ session_id: session.id, ordinal: job.payload.ordinal, asset_id: id }, { onConflict: "session_id,ordinal", ignoreDuplicates: true }));
   const ready = check(await db.from("audio_chunks").select("chunk_index").eq("asset_id", id)) ?? [];
   const completed = new Set(ready.map((c) => c.chunk_index));
+  // Job ids are deterministic and enqueueing ignores duplicates, so a chunk
+  // that failed three times would stay failed forever. Opening the chapter
+  // again is a reason to give it a fresh set of attempts.
+  check(await db.from("audio_jobs").update({ state: "queued", attempts: 0, error: null, available_at: new Date().toISOString() })
+    .eq("kind", "synthesize").eq("state", "failed").eq("payload->>assetId", id));
   for (let i = 0; i < chunks.length; i++) {
     if (!completed.has(i)) await enqueue(`synth:${id}:${stored.generation}:${i}`, session.id, "synthesize", { assetId: id, generation: stored.generation, chunkIndex: i, ordinal: job.payload.ordinal });
   }
@@ -119,7 +127,7 @@ export async function runAudioWorker() {
   } catch (error) {
     const message = error instanceof Error ? error.message : "Audio preparation failed";
     console.error("[tome] audio job failed", { id: job.id, attempt: job.attempts, message });
-    check(await db.from("audio_jobs").update({ state: job.attempts >= 3 ? "failed" : "queued", error: message,
+    check(await db.from("audio_jobs").update({ state: job.attempts >= MAX_ATTEMPTS ? "failed" : "queued", error: message,
       lease_until: null, available_at: new Date(Date.now() + 5000 * 2 ** job.attempts).toISOString() })
       .eq("id", job.id).eq("lease_token", job.lease_token));
   }

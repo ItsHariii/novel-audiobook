@@ -15,9 +15,13 @@ export async function GET(req: Request, context: Context) {
     const rows = await sessionMeta(session.id);
     await extendSession(session, rows);
     const status = await sessionStatus(session, { rows, have: Number.isInteger(have) && have > 0 ? have : 0 });
-    // `chapters` only holds ones the client lacks; nothing is ready only when both are empty.
-    if (status.from + status.chapters.length === 0 && !status.error) {
-      after(async () => { try { await runAudioWorker(); } catch (e) { console.error("[tome] preparation failed", e); } });
+    // Keep work moving whenever chapters are still being prepared, not only
+    // when nothing is ready: otherwise listening past the first chapter depends
+    // entirely on the cron schedule and stalls if it is late or missing.
+    if (status.preparing && !status.error) {
+      after(async () => {
+        try { await runAudioWorker(); await runAudioWorker(); } catch (e) { console.error("[tome] preparation failed", e); }
+      });
     }
     return Response.json(status, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) { return apiError(error); }
