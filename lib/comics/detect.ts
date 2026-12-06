@@ -13,6 +13,7 @@ export function looksLikeComic(raw: string): boolean {
   try { url = new URL(raw); } catch { return false; }
   const h = host(url);
   if (COMIC_HOSTS.some((c) => h === c || h.endsWith(`.${c}`))) return true;
-  if (/(^|\.)(manga|manhwa|manhua|webtoon|comic|scans?)[a-z0-9-]*\./i.test(h)) return true;
+  // Scan-group names usually say so somewhere in the host: "vortexscans.org", "flamecomics.xyz", "mangadex.org".
+  if (/(manga|manhwa|manhua|webtoon|comic|scans?)/i.test(h)) return true;
   return url.pathname.split("/").filter(Boolean).some((seg) => COMIC_PATH_RE.test(seg));
 }
