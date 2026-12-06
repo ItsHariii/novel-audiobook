@@ -14,6 +14,18 @@ export interface Chapter {
   // when distinct from the book title. Display under the book title in the
   // player.
   chapterLabel?: string;
+  /** Set for chapters of an uploaded PDF. */
+  pdf?: {
+    /** "Chapter 4", "Prologue", … shown above the title. */
+    eyebrow?: string;
+    /** "Part I · Slave" when the chapter sits in a named part. */
+    part?: string;
+    /** 1-based PDF page of each paragraph (absent for books imported earlier). */
+    pages?: number[];
+    startPage?: number;
+    endPage?: number;
+    pageCount: number;
+  };
 }
 
 export interface ChapterResponse {
