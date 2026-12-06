@@ -50,7 +50,10 @@ async function siteWideImage(origin: string): Promise<string | null> {
 async function fromSource(chapterUrl: string): Promise<string | null> {
   const origin = new URL(chapterUrl).origin;
   const siteWide = await siteWideImage(origin);
-  for (const url of [chapterUrl, ...seriesPages(chapterUrl)]) {
+  // The series page carries the real cover. A chapter page's image is often that
+  // chapter's own thumbnail (comic sites especially), so it only serves as a fallback.
+  const series = seriesPages(chapterUrl);
+  for (const url of series.length ? [...series, chapterUrl] : [chapterUrl]) {
     const html = await page(url);
     if (!html) continue;
     const cover = pickCover(coverCandidates(html, url), siteWide);
