@@ -61,3 +61,8 @@ test("signed cover URLs verify only with the same source and secret", () => {
   assert.ok(!verifyCoverUrl("https://cdn.example.com/c.jpg", sig, "other"));
   assert.ok(!verifyCoverUrl("https://cdn.example.com/c.jpg", "short", "secret"));
 });
+
+test("series page is tried before the chapter page when looking for a cover", async () => {
+  const { seriesPages } = await import("../lib/covers/extract");
+  assert.deepEqual(seriesPages("https://vortexscans.org/series/ordeal/chapter-16"), ["https://vortexscans.org/series/ordeal/", "https://vortexscans.org/series/"]);
+});

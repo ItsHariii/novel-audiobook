@@ -1,4 +1,4 @@
-import { extractText, getDocumentProxy, getMeta } from "unpdf";
+import { extractImages, extractText, getDocumentProxy, getMeta } from "unpdf";
 import { flattenOutline, type OutlineEntry } from "./outline";
 import { planChapters, type ChapterDraft } from "./chapters";
 
@@ -6,6 +6,8 @@ export interface ExtractedBook {
   title: string;
   pageCount: number;
   chapters: ChapterDraft[];
+  /** Small JPEG of the cover as a data URL, when the PDF has one. */
+  cover: string | null;
 }
 
 type Pdf = Awaited<ReturnType<typeof getDocumentProxy>>;
@@ -30,6 +32,27 @@ async function readOutline(pdf: Pdf): Promise<OutlineEntry[] | null> {
   }
 }
 
+/** The first portrait picture on the opening pages, shrunk to a cover-sized JPEG. */
+async function readCover(pdf: Pdf, pageCount: number): Promise<string | null> {
+  try {
+    const sharp = (await import("sharp")).default;
+    for (let page = 1; page <= Math.min(3, pageCount); page++) {
+      for (const img of await extractImages(pdf, page).catch(() => [])) {
+        const { width, height, data } = img;
+        const channels = Math.round(data.length / (width * height));
+        if (width < 300 || height < width * 1.1 || (channels !== 3 && channels !== 4)) continue;
+        const jpeg = await sharp(Buffer.from(data.buffer, data.byteOffset, data.byteLength), { raw: { width, height, channels: channels as 3 | 4 } })
+          .resize({ width: 400, withoutEnlargement: true })
+          .flatten({ background: "#ffffff" })
+          .jpeg({ quality: 78, mozjpeg: true })
+          .toBuffer();
+        return `data:image/jpeg;base64,${jpeg.toString("base64")}`;
+      }
+    }
+  } catch { /* a missing cover is fine */ }
+  return null;
+}
+
 export async function extractBook(bytes: Uint8Array): Promise<ExtractedBook> {
   const pdf = await getDocumentProxy(bytes);
   const { text } = await extractText(pdf, { mergePages: false });
@@ -37,5 +60,5 @@ export async function extractBook(bytes: Uint8Array): Promise<ExtractedBook> {
   const info = (meta?.info ?? {}) as { Title?: unknown };
   const title = typeof info.Title === "string" ? info.Title.trim() : "";
   const chapters = planChapters(text, await readOutline(pdf));
-  return { title, pageCount: text.length, chapters };
+  return { title, pageCount: text.length, chapters, cover: chapters.length ? await readCover(pdf, text.length) : null };
 }

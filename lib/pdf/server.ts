@@ -16,7 +16,7 @@ export async function ingestPdf(userId: string, id: string, path: string) {
     const chapters = book.chapters;
     if (!chapters.length) throw new HttpError(422, "This PDF has no selectable text (it may be scanned). Try a text-based PDF.");
     const row = check(await db.from("pdf_books").insert({
-      id, user_id: userId, title: book.title.slice(0, 200) || "Untitled PDF", page_count: book.pageCount, chapter_count: chapters.length,
+      id, user_id: userId, title: book.title.slice(0, 200) || "Untitled PDF", page_count: book.pageCount, chapter_count: chapters.length, cover: book.cover,
     }).select().single());
     check(await db.from("pdf_chapters").insert(chapters.map((c, i) => ({
       book_id: id, ordinal: i, label: c.label, paragraphs: c.paragraphs,

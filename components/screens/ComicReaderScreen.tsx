@@ -11,21 +11,22 @@ import { chapterProgress, locate, readLocalPosition, scrollFor, writeLocalPositi
 import type { ComicChapter } from "@/lib/comics/types";
 import type { ChapterProgress } from "@/lib/library/types";
 import type { HistoryItem } from "@/components/player/types";
+import { authorizedFetch } from "@/lib/supabase/browser";
 
 const SAVE_EVERY_MS = 1500;
 
-function toProgress(c: ComicChapter, pos: ComicPosition): ChapterProgress {
+function toProgress(c: ComicChapter, pos: ComicPosition, cover = c.coverUrl): ChapterProgress {
   return {
     chapterUrl: c.url, bookKey: c.bookId, title: c.bookTitle, bookTitle: c.bookTitle, chapterLabel: c.chapterLabel,
     source: c.source, mode: "reader", audioTime: 0, voice: "", readerChunk: pos.page, readerOffset: pos.offset,
-    wordIndex: 0, coverUrl: c.coverUrl, kind: "comic", pageCount: c.pages.length,
+    wordIndex: 0, coverUrl: cover, kind: "comic", pageCount: c.pages.length,
   };
 }
 
-function toHistory(c: ComicChapter, pos: ComicPosition): HistoryItem {
+function toHistory(c: ComicChapter, pos: ComicPosition, cover = c.coverUrl): HistoryItem {
   return {
     url: c.url, title: c.bookTitle, source: c.source, coverSeed: c.bookTitle, lastAt: Date.now(), bookTitle: c.bookTitle,
-    chapterLabel: c.chapterLabel, bookId: c.bookId, coverUrl: c.coverUrl, mode: "reader", kind: "comic",
+    chapterLabel: c.chapterLabel, bookId: c.bookId, coverUrl: cover, mode: "reader", kind: "comic",
     page: pos.page, pageCount: c.pages.length,
   };
 }
@@ -79,6 +80,19 @@ export function ComicReaderScreen(props: {
 
   const propsRef = useRef(props);
   propsRef.current = props;
+
+  // The page's own image is often just this chapter's thumbnail; the series page
+  // has the real cover. Looked up once per series, off the critical path.
+  const coverRef = useRef<Record<string, string>>({});
+  useEffect(() => {
+    if (!entry || entry.bookId in coverRef.current) return;
+    const { bookId, url, bookTitle } = entry;
+    coverRef.current[bookId] = "";
+    authorizedFetch(`/api/cover?url=${encodeURIComponent(url)}&title=${encodeURIComponent(bookTitle)}`)
+      .then((r) => r.json() as Promise<{ ok: boolean; cover?: string | null }>)
+      .then((d) => { if (d.ok && d.cover) coverRef.current[bookId] = d.cover; })
+      .catch(() => { delete coverRef.current[bookId]; });
+  }, [entry]);
   const chapterRef = useRef(chapter);
   chapterRef.current = chapter;
   const stripRef = useRef(strip);
@@ -99,12 +113,12 @@ export function ComicReaderScreen(props: {
     savedAt.current = now;
     const p = at ?? restoring.current ?? posRef.current;
     writeLocalPosition(c.url, p);
-    propsRef.current.capture(toProgress(c, p));
+    propsRef.current.capture(toProgress(c, p, coverRef.current[c.bookId] || c.coverUrl));
     // The on-device library only needs to hear about new pages, not every scroll.
     const visit = `${c.url}#${p.page}`;
     if (visited.current !== visit) {
       visited.current = visit;
-      propsRef.current.onVisit(toHistory(c, p));
+      propsRef.current.onVisit(toHistory(c, p, coverRef.current[c.bookId] || c.coverUrl));
     }
   }, []);
 
