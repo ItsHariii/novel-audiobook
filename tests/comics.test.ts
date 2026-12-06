@@ -76,6 +76,8 @@ test("comic links are told apart from novel links", () => {
   assert.equal(looksLikeComic("https://asuracomic.net/series/foo/chapter/3"), true);
   assert.equal(looksLikeComic("https://site.com/manga/foo/chapter-3"), true);
   assert.equal(looksLikeComic("https://mangadex.org/chapter/abc"), true);
+  assert.equal(looksLikeComic("https://vortexscans.org/series/ordeal/chapter-16"), true);
+  assert.equal(looksLikeComic("https://flamecomics.xyz/series/1/abc"), true);
   assert.equal(looksLikeComic("https://skydemonorder.com/projects/shadow-slave/chapter-45"), false);
   assert.equal(looksLikeComic("https://novtales.com/novel/foo/chapter-1"), false);
   assert.equal(looksLikeComic("not a url"), false);
